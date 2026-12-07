@@ -1,5 +1,5 @@
-name: Upstream self-hosted
-
+name: OpenBSD
+permissions: read-all
 on:
   workflow_dispatch: # disable for win32-openssh fork
   # push:

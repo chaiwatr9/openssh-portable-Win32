@@ -348,11 +348,14 @@ function Start-OpenSSHPackage
         $packageName = "OpenSSH-ARM"
     }
 
-    while((($service = Get-Service ssh-agent -ErrorAction SilentlyContinue) -ne $null) -and ($service.Status -ine 'Stopped'))
-    {
-        Stop-Service ssh-agent -Force
-        #sleep to wait the servicelog file write
-        Start-Sleep 5
+    $agentSvc = Get-CimInstance Win32_Service -Filter "Name='ssh-agent'" -ErrorAction SilentlyContinue
+    if ($null -ne $agentSvc -and $agentSvc.PathName -and $agentSvc.PathName.IndexOf($buildDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        while((($service = Get-Service ssh-agent -ErrorAction SilentlyContinue) -ne $null) -and ($service.Status -ine 'Stopped'))
+        {
+            Stop-Service ssh-agent -Force
+            #sleep to wait the servicelog file write
+            Start-Sleep 5
+        }
     }
 
     $packageDir = Join-Path $buildDir $packageName

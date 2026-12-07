@@ -17,3 +17,7 @@ if(${PORT} MATCHES "zlib")
 	set(VCPKG_CXX_FLAGS "${VCPKG_C_FLAGS} /sdl")
 	set(VCPKG_C_FLAGS "${VCPKG_C_FLAGS} /sdl")
 endif()
+
+if(${PORT} MATCHES "libfido2")
+	set(VCPKG_C_FLAGS "${VCPKG_C_FLAGS} /wd4815")
+endif()
