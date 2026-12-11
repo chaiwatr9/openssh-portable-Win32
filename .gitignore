@@ -1,4 +1,5 @@
 # Ignores in parent branch
+.todo.md
 Makefile
 buildpkg.sh
 config.h
