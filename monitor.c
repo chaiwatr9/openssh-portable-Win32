@@ -1,4 +1,4 @@
-/* $OpenBSD: monitor.c,v 1.274 2026/12/12 11:34:59 djm Exp $ */
+/* $OpenBSD: monitor.c,v 1.284 2026/12/18 07:26:05 djm Exp $ */
 /*
  * Copyright 2002 Niels Provos <provos@citi.umich.edu>
  * Copyright 2002 Markus Friedl <markus@openbsd.org>
@@ -63,6 +63,7 @@
 #include "hostfile.h"
 #include "auth.h"
 #include "cipher.h"
+#include "digest.h"
 #include "kex.h"
 #include "dh.h"
 #include "auth-pam.h"
@@ -76,6 +77,7 @@
 #include "log.h"
 #include "misc.h"
 #include "msg.h"
+#include "uidswap.h"
 #include "servconf.h"
 #include "monitor.h"
 #ifdef GSSAPI
@@ -93,6 +95,7 @@
 
 #ifdef GSSAPI
 static Gssctxt *gsscontext = NULL;
+static int gss_mic_ok = 0;	/* context bound to session by verified MIC */
 #endif
 
 /* Imports */
@@ -161,8 +164,9 @@ static u_int session_id2_len = 0;
 #endif /* WINDOWS */
 static u_char *session_id2 = NULL;
 static pid_t monitor_child_pid;
-static int auth_attempted = 0;
-static int invalid_user = 0;
+/* Read by sshd-session's LoginGraceTime signal handler */
+static volatile sig_atomic_t auth_attempted = 0;
+static volatile sig_atomic_t invalid_user = 0;
 static int compat_set = 0;
 
 struct mon_table {
@@ -675,7 +679,6 @@ mm_answer_state(struct ssh *ssh, int sock, struct sshbuf *unused)
 	debug_f("config len %zu", sshbuf_len(cfg));
 
 	if ((m = sshbuf_new()) == NULL ||
-	    (config = sshbuf_new()) == NULL ||
 	    (opts = sshbuf_new()) == NULL ||
 	    (confdata = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new failed");
@@ -783,12 +786,12 @@ int
 mm_answer_sign(struct ssh *ssh, int sock, struct sshbuf *m)
 {
 	struct sshkey *pubkey, *key;
-	struct sshbuf *sigbuf = NULL;
-	u_char *p = NULL, *signature = NULL;
+	struct sshbuf *sigbuf = NULL, *hash_input = NULL;
+	u_char *p = NULL, *signature = NULL, hash[SSH_DIGEST_MAX_LENGTH];
 	char *alg = NULL;
 	size_t datlen, siglen;
 	int r, is_proof = 0, keyid, agent_sock = -1;
-	u_int compat;
+	u_int compat, hash_alg;
 	const char proof_req[] = "hostkeys-prove-00@openssh.com";
 	static int nhostkey_proofs_done, *hostkey_proofs_done;
 
@@ -801,7 +804,9 @@ mm_answer_sign(struct ssh *ssh, int sock, struct sshbuf *m)
 	if ((r = sshkey_froms(m, &pubkey)) != 0 ||
 	    (r = sshbuf_get_string(m, &p, &datlen)) != 0 ||
 	    (r = sshbuf_get_cstring(m, &alg, NULL)) != 0 ||
-	    (r = sshbuf_get_u32(m, &compat)) != 0)
+	    (r = sshbuf_get_u32(m, &compat)) != 0 ||
+	    (r = sshbuf_get_u32(m, &hash_alg)) != 0 ||
+	    (r = sshbuf_froms(m, &hash_input)) != 0)
 		fatal_fr(r, "parse");
 
 	if ((keyid = get_hostkey_index(pubkey, 1, ssh)) == -1)
@@ -815,10 +820,6 @@ mm_answer_sign(struct ssh *ssh, int sock, struct sshbuf *m)
 	 *
 	 * Otherwise, verify the signature request is for a hostkey
 	 * proof.
-	 *
-	 * XXX perform similar check for KEX signature requests too?
-	 * it's not trivial, since what is signed is the hash, rather
-	 * than the full kex structure...
 	 */
 	if (datlen != 20 && datlen != 32 && datlen != 48 && datlen != 64) {
 		/*
@@ -853,7 +854,35 @@ mm_answer_sign(struct ssh *ssh, int sock, struct sshbuf *m)
 			    datlen, sshbuf_len(sigbuf));
 		sshbuf_free(sigbuf);
 		is_proof = 1;
+	} else {
+		/*
+		 * KEX signature request: the data to sign must be the hash
+		 * of the supplied exchange hash input, and the hostkey (K_S)
+		 * in the hash input must match the host key from the request.
+		 * The first such hash becomes the session ID that user
+		 * authentication signatures are bound to, so it must not be
+		 * an arbitrary value from the unprivileged process.
+		 */
+		if (hash_alg >= SSH_DIGEST_MAX ||
+		    ssh_digest_bytes(hash_alg) != datlen)
+			fatal_f("bad hash algorithm %u for data length %zu",
+			    hash_alg, datlen);
+		if ((r = ssh_digest_buffer(hash_alg, hash_input,
+		    hash, sizeof(hash))) != 0)
+			fatal_fr(r, "calculate exchange hash");
+		if (memcmp(p, hash, datlen) != 0)
+			fatal_f("exchange hash mismatch");
+		if ((r = sshbuf_skip_string(hash_input)) != 0 || /* V_C */
+		    (r = sshbuf_skip_string(hash_input)) != 0 || /* V_S */
+		    (r = sshbuf_skip_string(hash_input)) != 0 || /* I_C */
+		    (r = sshbuf_skip_string(hash_input)) != 0 || /* I_S */
+		    (r = sshkey_froms(hash_input, &pubkey)) != 0) /* K_S */
+			fatal_fr(r, "parse exchange hash input");
+		if (get_hostkey_index(pubkey, 1, ssh) != keyid)
+			fatal_f("exchange hash hostkey mismatch");
+		sshkey_free(pubkey);
 	}
+	sshbuf_free(hash_input);
 
 	/* save session id, it will be passed on the first call */
 	if (session_id2_len == 0) {
@@ -907,10 +936,8 @@ void
 mm_encode_server_options(struct sshbuf *m)
 {
 	int r;
-	struct sshbuf *config;
+	struct sshbuf *config = NULL;
 
-	if ((config = sshbuf_new()) == NULL)
-		fatal_f("sshbuf_new failed");
 	if ((r = serialise_server_options(&options, &config)) != 0)
 		fatal_fr(r, "serialise_server_options");
 	if ((r = sshbuf_put_stringb(m, config)) != 0)
@@ -951,11 +978,6 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 		authctxt->pw = fakepw();
 		goto out;
 	}
-
-#ifdef USE_PAM
-	if (options.use_pam)
-		start_pam(ssh);
-#endif
 
 	allowed = 1;
 	authctxt->pw = pwent;
@@ -1015,11 +1037,15 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 
 	/* Allow service/style information on the auth context */
 	monitor_permit(mon_dispatch, MONITOR_REQ_AUTHSERV, 1);
-	monitor_permit(mon_dispatch, MONITOR_REQ_AUTH2_READ_BANNER, 1);
+	/* The banner may only be asked for when a Banner file is configured */
+	if (options.banner != NULL)
+		monitor_permit(mon_dispatch, MONITOR_REQ_AUTH2_READ_BANNER, 1);
 
 #ifdef USE_PAM
-	if (options.use_pam)
+	if (options.use_pam) {
+		start_pam(ssh);
 		monitor_permit(mon_dispatch, MONITOR_REQ_PAM_INIT_CTX, 1);
+	}
 #endif
 
 	return (0);
@@ -1163,7 +1189,7 @@ int
 mm_answer_bsdauthquery(struct ssh *ssh, int sock, struct sshbuf *m)
 {
 	char *name, *infotxt;
-	u_int numprompts, *echo_on, success;
+	u_int i, numprompts, *echo_on, success;
 	char **prompts;
 	int r;
 
@@ -1188,6 +1214,8 @@ mm_answer_bsdauthquery(struct ssh *ssh, int sock, struct sshbuf *m)
 	if (success) {
 		free(name);
 		free(infotxt);
+		for (i = 0; i < numprompts; i++)
+			free(prompts[i]);
 		free(prompts);
 		free(echo_on);
 	}
@@ -1199,6 +1227,7 @@ int
 mm_answer_bsdauthrespond(struct ssh *ssh, int sock, struct sshbuf *m)
 {
 	char *response;
+	size_t resplen;
 	int r, authok;
 
 	if (!options.kbd_interactive_authentication)
@@ -1206,13 +1235,13 @@ mm_answer_bsdauthrespond(struct ssh *ssh, int sock, struct sshbuf *m)
 	if (authctxt->as == NULL)
 		fatal_f("no bsd auth session");
 
-	if ((r = sshbuf_get_cstring(m, &response, NULL)) != 0)
+	if ((r = sshbuf_get_cstring(m, &response, &resplen)) != 0)
 		fatal_fr(r, "parse");
 	authok = options.kbd_interactive_authentication &&
 	    auth_userresponse(authctxt->as, response, 0);
 	authctxt->as = NULL;
-	debug3_f("<%s> = <%d>", response, authok);
-	free(response);
+	debug3_f("authok = %d", authok);
+	freezero(response, resplen);
 
 	sshbuf_reset(m);
 	if ((r = sshbuf_put_u32(m, authok)) != 0)
@@ -1868,6 +1897,18 @@ mm_answer_term(struct ssh *ssh, int sock, struct sshbuf *req)
 	if (options.use_pam)
 		sshpam_cleanup();
 #endif
+#if defined(KRB5) || defined(GSSAPI)
+	temporarily_use_uid(authctxt->pw);
+#ifdef KRB5
+	if (authctxt->krb5_ctx && options.kerberos_ticket_cleanup)
+		krb5_cleanup_proc(authctxt);
+#endif
+#ifdef GSSAPI
+	if (options.gss_cleanup_creds)
+		ssh_gssapi_cleanup_creds();
+#endif
+	restore_uid();
+#endif /* defined(KRB5) || defined(GSSAPI) */
 
 	/* Don't forward signals to the child's PID once it has been reaped */
 	ssh_signal(SIGHUP, SIG_IGN);
@@ -2166,10 +2207,10 @@ int
 mm_answer_gss_setup_ctx(struct ssh *ssh, int sock, struct sshbuf *m)
 {
 	gss_OID_desc goid;
-	OM_uint32 major;
+	OM_uint32 major, minor;
 	size_t len;
 	u_char *p;
-	int r;
+	int r, present = 0;
 
 	if (!options.gss_authentication)
 		fatal_f("GSSAPI authentication not enabled");
@@ -2177,11 +2218,22 @@ mm_answer_gss_setup_ctx(struct ssh *ssh, int sock, struct sshbuf *m)
 		fatal_f("GSSAPI authentication not allowed");
 
 	ssh_gssapi_cleanup_global_client();
+	gss_mic_ok = 0;
+	monitor_permit(mon_dispatch, MONITOR_REQ_GSSCHECKMIC, 0);
+	monitor_permit(mon_dispatch, MONITOR_REQ_GSSUSEROK, 0);
 
 	if ((r = sshbuf_get_string(m, &p, &len)) != 0)
 		fatal_fr(r, "parse");
 	goid.elements = p;
 	goid.length = len;
+
+	/*
+	 * The unprivileged child checks the mechanism the client requested
+	 * against the supported set, but we can't rely on it having done so.
+	 */
+	if (GSS_ERROR(ssh_gssapi_test_oid_supported(&minor, &goid,
+	    &present)) || !present)
+		fatal_f("unsupported GSSAPI mechanism requested");
 
 	major = ssh_gssapi_server_ctx(&gsscontext, &goid);
 
@@ -2192,9 +2244,8 @@ mm_answer_gss_setup_ctx(struct ssh *ssh, int sock, struct sshbuf *m)
 		fatal_fr(r, "assemble");
 
 	mm_request_send(sock, MONITOR_ANS_GSSSETUP, m);
-
-	/* Now we have a context, enable the step */
-	monitor_permit(mon_dispatch, MONITOR_REQ_GSSSTEP, 1);
+	/* Enable the step if the request was successful */
+	monitor_permit(mon_dispatch, MONITOR_REQ_GSSSTEP, !GSS_ERROR(major));
 
 	return (0);
 }
@@ -2210,6 +2261,7 @@ mm_answer_gss_accept_ctx(struct ssh *ssh, int sock, struct sshbuf *m)
 
 	if (!options.gss_authentication)
 		fatal_f("GSSAPI authentication not enabled");
+	gss_mic_ok = 0;
 
 	if ((r = ssh_gssapi_get_buffer_desc(m, &in)) != 0)
 		fatal_fr(r, "ssh_gssapi_get_buffer_desc");
@@ -2226,9 +2278,11 @@ mm_answer_gss_accept_ctx(struct ssh *ssh, int sock, struct sshbuf *m)
 	gss_release_buffer(&minor, &out);
 
 	if (major == GSS_S_COMPLETE) {
+		int need_mic = (flags & GSS_C_INTEG_FLAG) != 0;
+
 		monitor_permit(mon_dispatch, MONITOR_REQ_GSSSTEP, 0);
-		monitor_permit(mon_dispatch, MONITOR_REQ_GSSUSEROK, 1);
-		monitor_permit(mon_dispatch, MONITOR_REQ_GSSCHECKMIC, 1);
+		monitor_permit(mon_dispatch, MONITOR_REQ_GSSCHECKMIC, need_mic);
+		monitor_permit(mon_dispatch, MONITOR_REQ_GSSUSEROK, !need_mic);
 	}
 	return (0);
 }
@@ -2237,19 +2291,39 @@ int
 mm_answer_gss_checkmic(struct ssh *ssh, int sock, struct sshbuf *m)
 {
 	gss_buffer_desc gssbuf, mic;
+	struct sshbuf *b, *sid;
 	OM_uint32 ret;
 	int r;
 
 	if (!options.gss_authentication)
 		fatal_f("GSSAPI authentication not enabled");
 
-	if ((r = ssh_gssapi_get_buffer_desc(m, &gssbuf)) != 0 ||
-	    (r = ssh_gssapi_get_buffer_desc(m, &mic)) != 0)
+	if ((r = ssh_gssapi_get_buffer_desc(m, &mic)) != 0)
 		fatal_fr(r, "ssh_gssapi_get_buffer_desc");
+
+	/*
+	 * Construct the expected MIC data from our own session ID, user
+	 * and service so that the MIC binds the GSSAPI context to this
+	 * session (RFC 4462 section 3.5).
+	 */
+	if (session_id2 == NULL || session_id2_len == 0)
+		fatal_f("no session ID");
+	if (authctxt->user == NULL || authctxt->service == NULL)
+		fatal_f("incomplete authctxt");
+	if ((b = sshbuf_new()) == NULL)
+		fatal_f("sshbuf_new");
+	if ((sid = sshbuf_from(session_id2, session_id2_len)) == NULL)
+		fatal_f("sshbuf_from");
+	ssh_gssapi_buildmic(b, authctxt->user, authctxt->service,
+	    "gssapi-with-mic", sid);
+	if ((gssbuf.value = sshbuf_mutable_ptr(b)) == NULL)
+		fatal_f("sshbuf_mutable_ptr");
+	gssbuf.length = sshbuf_len(b);
 
 	ret = ssh_gssapi_checkmic(gsscontext, &gssbuf, &mic);
 
-	free(gssbuf.value);
+	sshbuf_free(b);
+	sshbuf_free(sid);
 	free(mic.value);
 
 	sshbuf_reset(m);
@@ -2258,8 +2332,13 @@ mm_answer_gss_checkmic(struct ssh *ssh, int sock, struct sshbuf *m)
 
 	mm_request_send(sock, MONITOR_ANS_GSSCHECKMIC, m);
 
-	if (!GSS_ERROR(ret))
+	if (ret == GSS_S_COMPLETE) {
+		gss_mic_ok = 1;
 		monitor_permit(mon_dispatch, MONITOR_REQ_GSSUSEROK, 1);
+	} else {
+		gss_mic_ok = 0;
+		ssh_gssapi_cleanup_global_client();
+	}
 
 	return (0);
 }
@@ -2273,7 +2352,9 @@ mm_answer_gss_userok(struct ssh *ssh, int sock, struct sshbuf *m)
 	if (!options.gss_authentication)
 		fatal_f("GSSAPI authentication not enabled");
 
-	authenticated = authctxt->valid && ssh_gssapi_userok(authctxt->pw);
+	authenticated = authctxt->valid && gss_mic_ok &&
+	    ssh_gssapi_userok(authctxt->pw);
+	gss_mic_ok = 0;
 
 	sshbuf_reset(m);
 	if ((r = sshbuf_put_u32(m, authenticated)) != 0)

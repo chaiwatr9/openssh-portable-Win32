@@ -1,4 +1,4 @@
-/* $OpenBSD: session.c,v 1.358 2026/12/12 11:34:59 djm Exp $ */
+/* $OpenBSD: session.c,v 1.360 2026/12/18 10:57:31 djm Exp $ */
 /*
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
  *                    All rights reserved
@@ -1776,12 +1776,12 @@ session_dump(void)
 }
 
 int
-session_open(Authctxt *authctxt, int chanid)
+session_open(struct ssh *ssh, Authctxt *authctxt, int chanid)
 {
 	Session *s = session_new();
 	debug("session_open: channel %d", chanid);
 	if (s == NULL) {
-		error("no more sessions");
+		channel_noisylog(ssh, SYSLOG_LEVEL_ERROR, "no more sessions");
 		return 0;
 	}
 	s->authctxt = authctxt;
@@ -1968,7 +1968,8 @@ session_subsystem_req(struct ssh *ssh, Session *s)
 	}
 
 	if (!success) {
-		logit("subsystem request for %.100s by user %s failed, %s",
+		channel_noisylog(ssh, SYSLOG_LEVEL_INFO,
+		    "subsystem request for %.100s by user %s failed, %s",
 		    s->subsys, s->pw->pw_name,
 		    found ? "execution failed" : "subsystem not found");
 		/*
@@ -2009,7 +2010,8 @@ session_x11_req(struct ssh *ssh, Session *s)
 		success = session_setup_x11fwd(ssh, s);
 	else {
 		success = 0;
-		error("Invalid X11 forwarding data");
+		channel_noisylog(ssh, SYSLOG_LEVEL_ERROR,
+		    "Invalid X11 forwarding data");
 	}
 	if (!success) {
 		free(s->auth_proto);
@@ -2141,19 +2143,22 @@ session_signal_req(struct ssh *ssh, Session *s)
 
 	if ((r = sshpkt_get_cstring(ssh, &signame, NULL)) != 0 ||
 	    (r = sshpkt_get_end(ssh)) != 0) {
-		error_fr(r, "parse");
+		channel_noisylog_fr(ssh, r, SYSLOG_LEVEL_ERROR, "parse");
 		goto out;
 	}
 	if ((sig = name2sig(signame)) == -1) {
-		error_f("unsupported signal \"%s\"", signame);
+		channel_noisylog_f(ssh, SYSLOG_LEVEL_ERROR,
+		    "unsupported signal \"%.64s\"", signame);
 		goto out;
 	}
 	if (s->pid <= 0) {
-		error_f("no pid for session %d", s->self);
+		channel_noisylog_f(ssh, SYSLOG_LEVEL_ERROR,
+		    "no pid for session %d", s->self);
 		goto out;
 	}
 	if (s->forced || s->is_subsystem) {
-		error_f("refusing to send signal %s to %s session",
+		channel_noisylog_f(ssh, SYSLOG_LEVEL_ERROR,
+		    "refusing to send signal %s to %s session",
 		    signame, s->forced ? "forced-command" : "subsystem");
 		goto out;
 	}
@@ -2203,7 +2208,8 @@ session_input_channel_req(struct ssh *ssh, Channel *c, const char *rtype)
 	Session *s;
 
 	if ((s = session_by_channel(c->self)) == NULL) {
-		logit_f("no session %d req %.100s", c->self, rtype);
+		channel_noisylog_f(ssh, SYSLOG_LEVEL_INFO,
+		    "no session %d req %.100s", c->self, rtype);
 		return 0;
 	}
 	debug_f("session %d req %s", s->self, rtype);
@@ -2677,9 +2683,6 @@ do_cleanup(struct ssh *ssh, Authctxt *authctxt)
 	}
 #endif
 
-	if (!authctxt->authenticated)
-		return;
-
 #ifdef KRB5
 	/*
 	 * Remove the ticket cache written by Kerberos password
@@ -2688,8 +2691,11 @@ do_cleanup(struct ssh *ssh, Authctxt *authctxt)
 	 */
 	if (authctxt->krb5_ctx && (options.kerberos_ticket_cleanup ||
 	    !authctxt->authenticated))
- 		krb5_cleanup_proc(authctxt);
+		krb5_cleanup_proc(authctxt);
 #endif
+
+	if (!authctxt->authenticated)
+		return;
 
 #ifdef GSSAPI
 	if (options.gss_cleanup_creds)

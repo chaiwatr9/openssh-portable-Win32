@@ -1,4 +1,4 @@
-/* $OpenBSD: auth.c,v 1.169 2026/12/12 09:36:22 djm Exp $ */
+/* $OpenBSD: auth.c,v 1.170 2026/12/14 02:42:04 djm Exp $ */
 /*
  * Copyright (c) 2000 Markus Friedl.  All rights reserved.
  *
@@ -497,18 +497,20 @@ getpwnamallow(struct ssh *ssh, const char *user)
 	struct connection_info *ci;
 	u_int i;
 
+	if ((pw = getpwnam(user)) != NULL)
+		pw = pwcopy(pw);
+
 	ci = server_get_connection_info(ssh, 1, options.use_dns);
 #ifdef WINDOWS
 	/* getpwname - normalizes the incoming user and makes it lowercase
-	/* it must be duped as the server matching routines may use getpwnam() and
-	 * and free the name being assigned to the connection info structure
+	 * it must be duped as the server matching routines may use getpwnam() and
+	 * free the name being assigned to the connection info structure
 	 */
-	pw = getpwnam(user);
-	ci->user = pw? xstrdup(pw->pw_name): user;
+	ci->user = pw ? xstrdup(pw->pw_name) : user;
 	ci->user_invalid = (pw == NULL);
 #else
 	ci->user = user;
-	ci->user_invalid = getpwnam(user) == NULL;
+	ci->user_invalid = pw == NULL;
 #endif // WINDOWS
 	parse_server_match_config(&options, &includes, ci);
 	log_change_level(options.log_level);
@@ -522,12 +524,7 @@ getpwnamallow(struct ssh *ssh, const char *user)
 
 #if defined(_AIX) && defined(HAVE_SETAUTHDB)
 	aix_setauthdb(user);
-#endif
-#ifndef WINDOWS
 	pw = getpwnam(user);
-#endif
-
-#if defined(_AIX) && defined(HAVE_SETAUTHDB)
 	aix_restoreauthdb();
 #endif
 	if (pw == NULL) {
@@ -540,14 +537,17 @@ getpwnamallow(struct ssh *ssh, const char *user)
 #ifdef SSH_AUDIT_EVENTS
 		audit_event(ssh, SSH_INVALID_USER);
 #endif /* SSH_AUDIT_EVENTS */
-		return (NULL);
+		return NULL;
 	}
-	if (!allowed_user(ssh, pw))
-		return (NULL);
+	if (!allowed_user(ssh, pw)) {
+		pwfree(pw);
+		return NULL;
+	}
 #ifdef HAVE_LOGIN_CAP
 	if ((lc = login_getpwclass(pw)) == NULL) {
 		debug("unable to get login class: %s", user);
-		return (NULL);
+		pwfree(pw);
+		return NULL;
 	}
 #ifdef HAVE_AUTH_HOSTOK
 	from_host = auth_get_canonical_hostname(ssh, options.use_dns);
@@ -555,28 +555,29 @@ getpwnamallow(struct ssh *ssh, const char *user)
 	if (!auth_hostok(lc, from_host, from_ip)) {
 		debug("Denied connection for %.200s from %.200s [%.200s].",
 		      pw->pw_name, from_host, from_ip);
-		return (NULL);
+		pwfree(pw);
+		return NULL;
 	}
 #endif /* HAVE_AUTH_HOSTOK */
 #ifdef HAVE_AUTH_TIMEOK
 	if (!auth_timeok(lc, time(NULL))) {
 		debug("LOGIN %.200s REFUSED (TIME)", pw->pw_name);
-		return (NULL);
+		pwfree(pw);
+		return NULL;
 	}
 #endif /* HAVE_AUTH_TIMEOK */
 #ifdef BSD_AUTH
 	if ((as = auth_open()) == NULL || auth_setpwd(as, pw) != 0 ||
 	    auth_approval(as, lc, pw->pw_name, "ssh") <= 0) {
 		debug("Approval failure for %s", user);
+		pwfree(pw);
 		pw = NULL;
 	}
 	if (as != NULL)
 		auth_close(as);
 #endif
 #endif
-	if (pw != NULL)
-		return (pwcopy(pw));
-	return (NULL);
+	return pw;
 }
 
 /* Returns 1 if key is revoked by revoked_keys_file, 0 otherwise */

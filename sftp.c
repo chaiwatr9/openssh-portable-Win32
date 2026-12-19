@@ -1,4 +1,4 @@
-/* $OpenBSD: sftp.c,v 1.270 2026/12/12 10:44:19 djm Exp $ */
+/* $OpenBSD: sftp.c,v 1.278 2026/12/18 12:01:19 djm Exp $ */
 /*
  * Copyright (c) 2001-2004 Damien Miller <djm@openbsd.org>
  *
@@ -651,7 +651,7 @@ escape_glob(const char *s)
 	len = strlen(s);
 	ret = xcalloc(2, len + 1);
 	for (i = o = 0; i < len; i++) {
-		if (strchr("[]?*\\", s[i]) != NULL)
+		if (strchr("[]?*{}\\", s[i]) != NULL)
 			ret[o++] = '\\';
 		ret[o++] = s[i];
 	}
@@ -1240,6 +1240,8 @@ undo_glob_escape(char *s)
 		case '?':
 		case '[':
 		case '*':
+		case '{':
+		case '}':
 		case '\\':
 			s[j++] = s[i++];
 			break;
@@ -1256,6 +1258,16 @@ undo_glob_escape(char *s)
 }
 
 /*
+ * Characters that makeargv() must protect from glob(3) when they are
+ * quoted or escaped. Braces are included because "ls" uses GLOB_BRACE.
+ */
+static int
+is_glob_special(int c)
+{
+	return c != '\0' && strchr("?[*{}", c) != NULL;
+}
+
+/*
  * Split a string into an argument vector using sh(1)-style quoting,
  * comment and escaping rules, but with some tweaks to handle glob(3)
  * wildcards.
@@ -1264,8 +1276,9 @@ undo_glob_escape(char *s)
  *
  * Returns NULL on error or a NULL-terminated array of arguments.
  *
- * If "lastquote" is not NULL, the quoting character used for the last
- * argument is placed in *lastquote ("\0", "'" or "\"").
+ * If "lastquote" is not NULL, the quoting character in effect at the end
+ * of the last argument is placed in *lastquote ("\0", "'" or "\""). It is
+ * "\0" if the argument is unquoted there, including after a closed quote.
  *
  * If "terminated" is not NULL, *terminated will be set to 1 when the
  * last argument's quote has been properly terminated or 0 otherwise.
@@ -1300,6 +1313,13 @@ makeargv(const char *arg, int *argcp, int sloppy, char *lastquote,
 			error("Too many arguments.");
 			return NULL;
 		}
+		/*
+		 * The output can be longer than the input (see below), so
+		 * make sure there is always room for the most that a single
+		 * pass can append: four characters and a terminating NUL.
+		 */
+		if (j >= sizeof(argvs) - 5)
+			goto args_too_longs;
 		if (isspace((unsigned char)arg[i])) {
 			if (state == MA_UNQUOTED) {
 				/* Terminate current argument */
@@ -1335,16 +1355,13 @@ makeargv(const char *arg, int *argcp, int sloppy, char *lastquote,
 				if (arg[i + 1] == quot) {
 					i++;
 					argvs[j++] = arg[i];
-				} else if (arg[i + 1] == '?' ||
-				    arg[i + 1] == '[' || arg[i + 1] == '*') {
+				} else if (is_glob_special(arg[i + 1])) {
 					/*
 					 * Special case for sftp: append
 					 * double-escaped glob sequence -
 					 * glob will undo one level of
 					 * escaping. NB. string can grow here.
 					 */
-					if (j >= sizeof(argvs) - 5)
-						goto args_too_longs;
 					argvs[j++] = '\\';
 					argvs[j++] = arg[i++];
 					argvs[j++] = '\\';
@@ -1362,8 +1379,8 @@ makeargv(const char *arg, int *argcp, int sloppy, char *lastquote,
 					if (lastquote != NULL)
 						*lastquote = '\0';
 				}
-				if (arg[i + 1] == '?' || arg[i + 1] == '[' ||
-				    arg[i + 1] == '*' || arg[i + 1] == '\\') {
+				if (is_glob_special(arg[i + 1]) ||
+				    arg[i + 1] == '\\') {
 					/*
 					 * Special case for sftp: append
 					 * escaped glob sequence -
@@ -1412,14 +1429,12 @@ makeargv(const char *arg, int *argcp, int sloppy, char *lastquote,
 					*lastquote = '\0';
 			}
 			if ((state == MA_SQUOTE || state == MA_DQUOTE) &&
-			    (arg[i] == '?' || arg[i] == '[' || arg[i] == '*')) {
+			    is_glob_special(arg[i])) {
 				/*
 				 * Special case for sftp: escape quoted
 				 * glob(3) wildcards. NB. string can grow
 				 * here.
 				 */
-				if (j >= sizeof(argvs) - 3)
-					goto args_too_longs;
 				argvs[j++] = '\\';
 				argvs[j++] = arg[i];
 			} else
@@ -2294,6 +2309,8 @@ complete_match(EditLine *el, struct sftp_conn *conn, char *remote_path,
 			case '#':
 			case '*':
 			case '?':
+			case '{':
+			case '}':
 				if (terminated || quote == '\0' ||
 				    tmp2[i] == quote || tmp2[i] == '\\') {
 					if (el_insertstr(el, ins) == -1)
@@ -2350,13 +2367,18 @@ complete(EditLine *el, int ch)
 	line[cursor] = '\0';
 	argv = makeargv(line, &carg, 1, &quote, &terminated);
 	free(line);
+	if (argv == NULL)
+		return ret;
 
 	/* Get all the arguments on the line */
 	len = lf->lastchar - lf->buffer;
 	line = xmalloc(len + 1);
 	memcpy(line, lf->buffer, len);
 	line[len] = '\0';
-	argv = makeargv(line, &argc, 1, NULL, NULL);
+	if ((argv = makeargv(line, &argc, 1, NULL, NULL)) == NULL) {
+		free(line);
+		return ret;
+	}
 
 	/* Ensure cursor is at EOL or a argument boundary */
 	if (line[cursor] != ' ' && line[cursor] != '\0' &&
@@ -2430,8 +2452,9 @@ static int
 interactive_loop(struct sftp_conn *conn, char *file1, char *file2)
 {
 	char *remote_path;
-	char *dir = NULL, *startdir = NULL;
-	char cmd[2048];
+	char *dir = NULL, *startdir = NULL, *cmd = NULL;
+	size_t cmdsize = 0;
+	ssize_t n;
 	int r, err, interactive;
 	EditLine *el = NULL;
 #ifdef USE_LIBEDIT
@@ -2491,22 +2514,21 @@ interactive_loop(struct sftp_conn *conn, char *file1, char *file2)
 		 */
 		if (file2 == NULL && (path_must_be_dir(file1) ||
 		    sftp_remote_is_dir(conn, dir))) {
+			char *cdcmd = NULL;
+
 			if (!quiet)
 				mprintf("Changing to: %s\n", dir);
-			r = snprintf(cmd, sizeof cmd, "cd \"%s\"", dir);
-			if (r < 0 || (size_t)r >= sizeof(cmd)) {
-				error("Remote path too long");
-				err = -1;
-				goto bad;
-			}
-			if (parse_dispatch_command(conn, cmd,
-			    &remote_path, startdir, 1, 0) != 0) {
+			xasprintf(&cdcmd, "cd \"%s\"", dir);
+			r = parse_dispatch_command(conn, cdcmd,
+			    &remote_path, startdir, 1, 0);
+			free(cdcmd);
+			if (r != 0) {
 				err = -1;
 				goto bad;
 			}
 		} else {
-			err = process_get(conn, dir, file2, remote_path, 0, 0,
-			    global_aflag, 0);
+			err = process_get(conn, file1, file2, remote_path,
+			    0, 0, global_aflag, 0);
  bad:
 			free(dir);
 			free(startdir);
@@ -2544,12 +2566,25 @@ interactive_loop(struct sftp_conn *conn, char *file1, char *file2)
 				printf("sftp> ");
 				fflush(stdout);
 			}
-			if (fgets(cmd, sizeof(cmd), infile) == NULL) {
+			if ((n = getline(&cmd, &cmdsize, infile)) == -1) {
 				if (interactive)
 					printf("\n");
-				if (interrupted)
+				if (interrupted) {
+					/* EINTR leaves the stream in error */
+					clearerr(infile);
 					continue;
+				}
 				break;
+			}
+			if (n > 0 && cmd[n - 1] == '\n')
+				cmd[--n] = '\0';
+			if ((size_t)n >= MAXARGLEN) {
+				error("Input line too long");
+				if (batchmode) {
+					err = -1;
+					break;
+				}
+				continue;
 			}
 		} else {
 #ifdef USE_LIBEDIT
@@ -2564,10 +2599,12 @@ interactive_loop(struct sftp_conn *conn, char *file1, char *file2)
 				break;
 			}
 			history(hl, &hev, H_ENTER, line);
-			if (strlcpy(cmd, line, sizeof(cmd)) >= sizeof(cmd)) {
+			if (strlen(line) >= MAXARGLEN) {
 				fprintf(stderr, "Error: input line too long\n");
 				continue;
 			}
+			free(cmd);
+			cmd = xstrdup(line);
 #endif /* USE_LIBEDIT */
 		}
 
@@ -2583,6 +2620,7 @@ interactive_loop(struct sftp_conn *conn, char *file1, char *file2)
 			break;
 	}
 	ssh_signal(SIGCHLD, SIG_DFL);
+	free(cmd);
 	free(remote_path);
 	free(startdir);
 	free(conn);
@@ -2701,7 +2739,7 @@ int
 main(int argc, char **argv)
 {
 	int r, in, out, ch, err, tmp, port = -1, noisy = 0;
-	char *host = NULL, *user, *cp, **cpp, *file2 = NULL;
+	char *host = NULL, *user, **cpp, *file2 = NULL;
 	int debug_level = 0;
 	char *file1 = NULL, *sftp_server = NULL;
 	char *ssh_program = _PATH_SSH_PROGRAM, *sftp_direct = NULL;
@@ -2759,7 +2797,7 @@ main(int argc, char **argv)
 		case 'P':
 			port = a2port(optarg);
 			if (port <= 0)
-				fatal("Bad port \"%s\"\n", optarg);
+				fatal("Bad port \"%s\"", optarg);
 			break;
 		case 'v':
 			if (debug_level < 3) {
@@ -2778,9 +2816,16 @@ main(int argc, char **argv)
 			global_aflag = 1;
 			break;
 		case 'B':
-			copy_buffer_len = strtol(optarg, &cp, 10);
-			if (copy_buffer_len == 0 || *cp != '\0')
-				fatal("Invalid buffer size \"%s\"", optarg);
+			/*
+			 * The transfer buffer is used to build SSH2_FXP_WRITE
+			 * requests, so leave room for the message header.
+			 */
+			llv = strtonum(optarg, 1, SFTP_MAX_MSG_LENGTH - 1024,
+			    &errstr);
+			if (errstr != NULL)
+				fatal("Invalid buffer size \"%s\": %s", optarg,
+				    errstr);
+			copy_buffer_len = (size_t)llv;
 			break;
 		case 'b':
 			if (batchmode)
@@ -2817,10 +2862,11 @@ main(int argc, char **argv)
 			global_rflag = 1;
 			break;
 		case 'R':
-			num_requests = strtol(optarg, &cp, 10);
-			if (num_requests == 0 || *cp != '\0')
-				fatal("Invalid number of requests \"%s\"",
-				    optarg);
+			llv = strtonum(optarg, 1, 256 * 1024, &errstr);
+			if (errstr != NULL)
+				fatal("Invalid number of requests \"%s\": %s",
+				    optarg, errstr);
+			num_requests = (size_t)llv;
 			break;
 		case 's':
 			sftp_server = optarg;

@@ -1,4 +1,4 @@
-/* $OpenBSD: scp.c,v 1.283 2026/12/01 10:22:39 djm Exp $ */
+/* $OpenBSD: scp.c,v 1.290 2026/12/18 12:01:19 djm Exp $ */
 /*
  * scp - secure remote copy.  This is basically patched BSD rcp which
  * uses ssh to do the data transfer (instead of using rcmd).
@@ -122,7 +122,18 @@
 
 extern char *__progname;
 
-#define COPY_BUFLEN	16384
+#define SSH_SCP_LEGACY_DISABLE_ENV	"SSH_SCP_LEGACY_DISABLE"
+#define COPY_BUFLEN			16384
+
+/* Maximum depth to descend in directory trees */
+#define MAX_DIR_DEPTH			64
+
+/* Directory separator characters */
+#if defined(HAVE_CYGWIN) || defined(WINDOWS)
+# define SCP_DIRECTORY_CHARS		"/\\"
+#else
+# define SCP_DIRECTORY_CHARS		"/"
+#endif
 
 int do_cmd(char *, char *, char *, int, int, char *, int *, int *, pid_t *);
 int do_cmd2(char *, char *, int, char *, int, int);
@@ -582,9 +593,9 @@ enum scp_mode_e {
 };
 
 int response(void);
-void rsource(char *, struct stat *);
-void sink(int, char *[], const char *);
-void source(int, char *[]);
+void rsource(char *, struct stat *, int);
+void sink(int, char *[], const char *, int);
+void source(int, char *[], int);
 void tolocal(int, char *[], enum scp_mode_e, char *sftp_direct);
 void toremote(int, char *[], enum scp_mode_e, char *sftp_direct);
 void usage(void);
@@ -716,7 +727,7 @@ main(int argc, char **argv)
 		case 'P':
 			sshport = a2port(optarg);
 			if (sshport <= 0)
-				fatal("bad port \"%s\"\n", optarg);
+				fatal("bad port \"%s\"", optarg);
 			break;
 		case 'B':
 			addargs(&remote_remote_args, "-oBatchmode=yes");
@@ -821,6 +832,11 @@ main(int argc, char **argv)
 	if (iamremote)
 		mode = MODE_SCP;
 
+	if (mode == MODE_SCP && getenv(SSH_SCP_LEGACY_DISABLE_ENV) != NULL) {
+		fatal("scp protocol is disabled by $%s",
+		    SSH_SCP_LEGACY_DISABLE_ENV);
+	}
+
 	if ((pwd = getpwuid(userid = getuid())) == NULL)
 		fatal("unknown user %u", (u_int) userid);
 
@@ -843,12 +859,12 @@ main(int argc, char **argv)
 	if (fflag) {
 		/* Follow "protocol", send data. */
 		(void) response();
-		source(argc, argv);
+		source(argc, argv, 0);
 		exit(errs != 0);
 	}
 	if (tflag) {
 		/* Receive data. */
-		sink(argc, argv, NULL);
+		sink(argc, argv, NULL, 0);
 		exit(errs != 0);
 	}
 	if (argc < 2)
@@ -1159,8 +1175,11 @@ brace_expand(const char *pattern, char ***patternsp, size_t *npatternsp)
 		}
 		/*
 		 * Pattern did not expand; append the filename component to
-		 * the completed list
+		 * the completed list. Trailing slashes are removed first, as
+		 * source() on the remote end does.
 		 */
+		for (i = strlen(cp); i > 1 && cp[i - 1] == '/'; i--)
+			cp[i - 1] = '\0';
 		if ((cp2 = strrchr(cp, '/')) != NULL)
 			*cp2++ = '\0';
 		else
@@ -1396,7 +1415,7 @@ toremote(int argc, char **argv, enum scp_mode_e mode, char *sftp_direct)
 					exit(1);
 				free(bp);
 			}
-			source(1, argv + i);
+			source(1, argv + i, 0);
 		}
 	}
 out:
@@ -1525,7 +1544,7 @@ tolocal(int argc, char **argv, enum scp_mode_e mode, char *sftp_direct)
 			continue;
 		}
 		free(bp);
-		sink(1, argv + argc - 1, src);
+		sink(1, argv + argc - 1, src, 0);
 		(void) close(remin);
 		remin = remout = -1;
 	}
@@ -1680,7 +1699,7 @@ source_sftp(int argc, char *src, char *targ, struct sftp_conn *conn)
 }
 
 void
-source(int argc, char **argv)
+source(int argc, char **argv, int depth)
 {
 	struct stat stb;
 	static BUF buffer;
@@ -1737,7 +1756,7 @@ syserr:			run_err("%s: %s", name, strerror(errno));
 			break;
 		case S_IFDIR:
 			if (iamrecursive) {
-				rsource(name, &stb);
+				rsource(name, &stb, depth);
 				goto next;
 			}
 			/* FALLTHROUGH */
@@ -1836,7 +1855,7 @@ next:			if (fd != -1) {
 }
 
 void
-rsource(char *name, struct stat *statp)
+rsource(char *name, struct stat *statp, int depth)
 {
 	DIR *dirp;
 	struct dirent *dp;
@@ -1851,6 +1870,11 @@ rsource(char *name, struct stat *statp)
 	path = xmalloc(path_len);
 #endif
 
+	if (depth >= MAX_DIR_DEPTH) {
+		run_err("%s: maximum directory depth exceeded: %d levels",
+		    name, depth);
+		return;
+	}
 	if (!(dirp = opendir(name))) {
 		run_err("%s: %s", name, strerror(errno));
 		return;
@@ -1908,7 +1932,7 @@ rsource(char *name, struct stat *statp)
 		(void) snprintf(path, sizeof path, "%s/%s", name, dp->d_name);
 #endif
 		vect[0] = path;
-		source(1, vect);
+		source(1, vect, depth + 1);
 	}
 #ifdef WINDOWS
 	if (path)
@@ -2007,7 +2031,7 @@ sink_sftp(int argc, char *dst, const char *src, struct sftp_conn *conn)
 		else
 			abs_dst = xstrdup(dst);
 
-		debug("Fetching %s to %s\n", g.gl_pathv[i], abs_dst);
+		debug("Fetching %s to %s", g.gl_pathv[i], abs_dst);
 		if (sftp_globpath_is_dir(g.gl_pathv[i]) && iamrecursive) {
 			if (sftp_download_dir(conn, g.gl_pathv[i], abs_dst,
 			    NULL, pflag, SFTP_PROGRESS_ONLY, 0, 0, 1, 1) == -1)
@@ -2039,7 +2063,7 @@ out:
 	 (sizeof(type) != 4 && sizeof(type) != 8))
 
 void
-sink(int argc, char **argv, const char *src)
+sink(int argc, char **argv, const char *src, int depth)
 {
 	static BUF buffer;
 	struct stat stb;
@@ -2080,10 +2104,12 @@ sink(int argc, char **argv, const char *src)
 	(void) atomicio(vwrite, remout, "", 1);
 	if (stat(targ, &stb) == 0 && S_ISDIR(stb.st_mode))
 		targisdir = 1;
-	if (src != NULL && !iamrecursive && !Tflag) {
+	if (src != NULL && !Tflag) {
 		/*
 		 * Prepare to try to restrict incoming filenames to match
-		 * the requested destination file glob.
+		 * the requested destination file glob. For recursive copies
+		 * this applies to the top-level names only; the contents of
+		 * directories are not known in advance.
 		 */
 		if (brace_expand(src, &patterns, &npatterns) != 0)
 			fatal_f("could not expand pattern");
@@ -2102,6 +2128,8 @@ sink(int argc, char **argv, const char *src)
 			*cp++ = ch;
 		} while (cp < &buf[sizeof(buf) - 1] && ch != '\n');
 		*cp = 0;
+		if (ch != '\n')
+			SCREWUP("line too long");
 		if (verbose_mode)
 			fmprintf(stderr, "Sink: %s", buf);
 
@@ -2189,11 +2217,7 @@ sink(int argc, char **argv, const char *src)
 			SCREWUP("size out of range");
 		size = (off_t)ull;
 
-#ifdef WINDOWS
-		if (*cp == '\0' || strchr(cp, '/') != NULL || strchr(cp, '\\') != NULL ||
-#else
-		if (*cp == '\0' || strchr(cp, '/') != NULL ||
-#endif
+		if (*cp == '\0' || strpbrk(cp, SCP_DIRECTORY_CHARS) != NULL ||
 		    strcmp(cp, ".") == 0 || strcmp(cp, "..") == 0) {
 			run_err("error: unexpected filename: %s", cp);
 			exit(1);
@@ -2201,7 +2225,7 @@ sink(int argc, char **argv, const char *src)
 		if (npatterns > 0) {
 			for (n = 0; n < npatterns; n++) {
 				if (strcmp(patterns[n], cp) == 0 ||
-				    fnmatch(patterns[n], cp, 0) == 0)
+				    fnmatch(patterns[n], cp, FNM_PERIOD) == 0)
 					break;
 			}
 			if (n >= npatterns) {
@@ -2237,6 +2261,12 @@ sink(int argc, char **argv, const char *src)
 			int mod_flag = pflag;
 			if (!iamrecursive)
 				SCREWUP("received directory without -r");
+			if (depth >= MAX_DIR_DEPTH) {
+				setimes = 0;
+				run_err("%s: maximum directory depth exceeded: "
+				    "%d levels", np, depth);
+				continue;
+			}
 			if (exists) {
 				if (!S_ISDIR(stb.st_mode)) {
 					errno = ENOTDIR;
@@ -2251,7 +2281,7 @@ sink(int argc, char **argv, const char *src)
 					goto bad;
 			}
 			vect[0] = xstrdup(np);
-			sink(1, vect, src);
+			sink(1, vect, NULL, depth + 1);
 			if (setimes) {
 				setimes = 0;
 				(void) utimes(vect[0], tv);
@@ -2488,7 +2518,7 @@ throughlocal_sftp(struct sftp_conn *from, struct sftp_conn *to,
 		else
 			abs_dst = xstrdup(target);
 
-		debug("Fetching %s to %s\n", g.gl_pathv[i], abs_dst);
+		debug("Fetching %s to %s", g.gl_pathv[i], abs_dst);
 		if (sftp_globpath_is_dir(g.gl_pathv[i]) && iamrecursive) {
 			if (sftp_crossload_dir(from, to, g.gl_pathv[i], abs_dst,
 			    NULL, pflag, SFTP_PROGRESS_ONLY, 1) == -1)
@@ -2538,6 +2568,8 @@ response(void)
 			*cp++ = ch;
 		} while (cp < &rbuf[sizeof(rbuf) - 1] && ch != '\n');
 
+		if (ch != '\n')
+			fatal("protocol error: response too long");
 		if (!iamremote) {
 			cp[-1] = '\0';
 			(void) snmprintf(visbuf, sizeof(visbuf),
@@ -2568,8 +2600,7 @@ run_err(const char *fmt,...)
 {
 	static FILE *fp;
 	va_list ap;
-	char *msg, *encmsg;
-	size_t len;
+	char *msg, encmsg[2040];
 
 	++errs;
 	if (fp != NULL || (remout != -1 && (fp = fdopen(remout, "w")))) {
@@ -2577,21 +2608,18 @@ run_err(const char *fmt,...)
 		xvasprintf(&msg, fmt, ap);
 		va_end(ap);
 		/*
-		 * Error messages are a single protocol record; a newline in
-		 * the message (e.g. from a filename) would let the rest of
-		 * it be parsed by the peer as further records.
+		 * Error messages must reach the peer as a single protocol
+		 * record: a single line that fits within the 2048 byte
+		 * buffers used by sink() and response().
 		 */
-		if (strchr(msg, '\n') != NULL) {
-			len = strlen(msg) * 4 + 1;
-			encmsg = xmalloc(len);
-			strnvis(encmsg, msg, len, VIS_NL);
-			free(msg);
-			msg = encmsg;
-		}
-		(void) fprintf(fp, "%c", 0x01);
-		(void) fprintf(fp, "scp: %s\n", msg);
-		(void) fflush(fp);
+		if (strchr(msg, '\n') != NULL)
+			strnvis(encmsg, msg, sizeof(encmsg), VIS_NL);
+		else
+			strlcpy(encmsg, msg, sizeof(encmsg));
 		free(msg);
+		(void) fprintf(fp, "%c", 0x01);
+		(void) fprintf(fp, "scp: %s\n", encmsg);
+		(void) fflush(fp);
 	}
 
 	if (!iamremote) {
